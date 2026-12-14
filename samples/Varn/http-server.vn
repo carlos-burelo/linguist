@@ -1,0 +1,435 @@
+import {
+    tcpListen$,
+    tcpListenTls$,
+    tcpAccept$,
+    tcpWrite$,
+    tcpClose$,
+    tcpCloseListener$,
+    socketLocalPort$,
+    sendHttpResponse$,
+    sendHttpHead$,
+    httpMethodName$,
+    HttpMethod,
+} from "runtime:net";
+import { spawn, Task } from "std:task";
+import { TimeoutError } from "std:error";
+
+import {
+    Request,
+    RequestInit,
+    Response,
+    RawRequest,
+    readHttpRequest,
+    HttpRejection,
+    Route,
+    Handler,
+    Middleware,
+} from "std:http/core";
+import { AsyncReader } from "std:io";
+import { WireReader } from "std:http/wire";
+
+function allMethods(): HttpMethod[] {
+    return [
+        HttpMethod.GET,
+        HttpMethod.HEAD,
+        HttpMethod.POST,
+        HttpMethod.PUT,
+        HttpMethod.DELETE,
+        HttpMethod.PATCH,
+        HttpMethod.OPTIONS,
+        HttpMethod.CONNECT,
+        HttpMethod.TRACE,
+    ];
+}
+
+struct Matched {
+    handler: Handler;
+    params: Map<str, str>;
+}
+
+export class HttpServer {
+    private _port: int = 0;
+    private _listenerId: int = -1;
+    private _isListening: bool = false;
+    private _staticRoutes: Map<str, Route[]> = new Map<str, Route[]>();
+    private _dynamicRoutes: Route[] = [];
+    private _middlewares: Middleware[] = [];
+    private _fetchHandler: Handler? = null;
+    private _maxContentLength: int = 10485760;
+    private _readTimeoutMs: int = 30000;
+
+    constructor(fetchHandler?: Handler) {
+        this._staticRoutes = new Map<str, Route[]>();
+        this._dynamicRoutes = [];
+        this._middlewares = [];
+        this._maxContentLength = 10485760;
+        this._fetchHandler = fetchHandler;
+    }
+
+    use(middleware: Middleware): HttpServer {
+        this._middlewares.push(middleware);
+        return this;
+    }
+
+    maxContentLength(limitBytes: int): HttpServer {
+        this._maxContentLength = limitBytes;
+        return this;
+    }
+
+    readTimeout(ms: int): HttpServer {
+        this._readTimeoutMs = ms;
+        return this;
+    }
+
+    route(method: HttpMethod?, pattern: str, handler: Handler): HttpServer {
+        const route = new Route(method, pattern, handler);
+        if(route.isStatic) {
+            const bucket = this._staticRoutes.get(pattern);
+            if(bucket == null) {
+                this._staticRoutes.set(pattern, [route]);
+            } else {
+                bucket.push(route);
+            }
+        } else {
+            this._dynamicRoutes.push(route);
+        }
+        return this;
+    }
+
+    get(pattern: str, handler: Handler): HttpServer {
+        return this.route(HttpMethod.GET, pattern, handler);
+    }
+
+    post(pattern: str, handler: Handler): HttpServer {
+        return this.route(HttpMethod.POST, pattern, handler);
+    }
+
+    put(pattern: str, handler: Handler): HttpServer {
+        return this.route(HttpMethod.PUT, pattern, handler);
+    }
+
+    delete(pattern: str, handler: Handler): HttpServer {
+        return this.route(HttpMethod.DELETE, pattern, handler);
+    }
+
+    patch(pattern: str, handler: Handler): HttpServer {
+        return this.route(HttpMethod.PATCH, pattern, handler);
+    }
+
+    options(pattern: str, handler: Handler): HttpServer {
+        return this.route(HttpMethod.OPTIONS, pattern, handler);
+    }
+
+    all(pattern: str, handler: Handler): HttpServer {
+        return this.route(null, pattern, handler);
+    }
+
+    cors(origin: str = "*", methods: HttpMethod[] = allMethods(), headers: str = "*"): HttpServer {
+        const allowed = methods.map((m: HttpMethod): str => httpMethodName$(m)).join(",");
+        this.use(async (req: Request, next: () => Task<Response?>): Task<Response?> => {
+            if(req.method == HttpMethod.OPTIONS) {
+                const res = new Response("", 204);
+                res.headers.set("Access-Control-Allow-Origin", origin);
+                res.headers.set("Access-Control-Allow-Methods", allowed);
+                res.headers.set("Access-Control-Allow-Headers", headers);
+                return res;
+            }
+            const res = await next();
+            if(res != null) {
+                res.headers.set("Access-Control-Allow-Origin", origin);
+                res.headers.set("Access-Control-Allow-Methods", allowed);
+                res.headers.set("Access-Control-Allow-Headers", headers);
+            }
+            return res;
+        });
+        return this;
+    }
+
+    get port(): int {
+        return this._port;
+    }
+
+    get isListening(): bool {
+        return this._isListening;
+    }
+
+    listen(port: int, host: str = "127.0.0.1"): void {
+        if(this._isListening) return;
+        this._listenerId = tcpListen$(port, host);
+        this._port = socketLocalPort$(this._listenerId);
+        this._isListening = true;
+
+        spawn(this._acceptLoop());
+    }
+
+    listenTls(port: int, cert: str, key: str, host: str = "127.0.0.1", clientCa?: str): void {
+        if(this._isListening) return;
+        this._listenerId = tcpListenTls$(port, host, cert, key, clientCa);
+        this._port = socketLocalPort$(this._listenerId);
+        this._isListening = true;
+
+        spawn(this._acceptLoop());
+    }
+
+    close(): void {
+        if(!this._isListening) return;
+        this._isListening = false;
+        if(this._listenerId != -1) {
+            tcpCloseListener$(this._listenerId);
+            this._listenerId = -1;
+        }
+    }
+
+    private async _acceptLoop(): Task<void> {
+        while(this._isListening) {
+            await this._acceptNext();
+        }
+    }
+
+    private async _acceptNext(): Task<void> {
+        let connId = -1;
+        try {
+            connId = await tcpAccept$(this._listenerId);
+        } catch {
+            this._isListening = false;
+            return;
+        }
+        spawn(this._handleConnection(connId));
+    }
+
+    private async _sendWebResponse(connId: int, responseObj: Response): Task<void> {
+        const stream = responseObj.bodyStream;
+        if(stream != null) {
+            await this._sendChunked(connId, responseObj, stream);
+            return;
+        }
+        const hdrs = responseObj.headers.toMap();
+        await sendHttpResponse$(
+            connId,
+            responseObj.status,
+            responseObj.statusText,
+            hdrs,
+            responseObj.body,
+            responseObj.cookies,
+        );
+    }
+
+    private async _sendChunked(
+        connId: int,
+        responseObj: Response,
+        reader: AsyncReader,
+    ): Task<void> {
+        await sendHttpHead$(
+            connId,
+            responseObj.status,
+            responseObj.statusText,
+            responseObj.headers.toMap(),
+            responseObj.cookies,
+        );
+        let reading = true;
+        while(reading) {
+            const chunk = await reader.read(8192);
+            if(chunk == null) {
+                reading = false;
+            } else if(chunk.length == 0) {
+                reading = false;
+            } else {
+                const hexLen = chunk.length.toHex();
+                await tcpWrite$(connId, hexLen + "\r\n");
+                await tcpWrite$(connId, chunk);
+                await tcpWrite$(connId, "\r\n");
+            }
+        }
+        await tcpWrite$(connId, "0\r\n\r\n");
+    }
+
+    private _match(method: HttpMethod, pathOnly: str): Matched? {
+        const bucket = this._staticRoutes.get(pathOnly);
+        if(bucket != null) {
+            for(let route in bucket) {
+                if(route.accepts(method)) {
+                    return new Matched(handler: route.handler, params: new Map<str, str>());
+                }
+            }
+        }
+        if(this._dynamicRoutes.length > 0) {
+            const pathSegments = pathOnly.split("/");
+            for(let route in this._dynamicRoutes) {
+                const params = route.match(method, pathSegments);
+                if(params != null) {
+                    return new Matched(handler: route.handler, params: params);
+                }
+            }
+        }
+        const fallback = this._fetchHandler;
+        if(fallback != null) {
+            return new Matched(handler: fallback, params: new Map<str, str>());
+        }
+        return null;
+    }
+
+    private async _respond(connId: int, rawReq: RawRequest, method: HttpMethod): Task<void> {
+        let pathOnly = rawReq.path;
+        let queryStr = "";
+        const qIdx = rawReq.path.indexOf("?");
+        if(qIdx != null) {
+            pathOnly = rawReq.path.slice(0, qIdx);
+            queryStr = rawReq.path.slice(qIdx + 1);
+        }
+
+        const matched = this._match(method, pathOnly);
+
+        const reqObj = new Request(
+            rawReq.path,
+            new RequestInit(method: method, headers: rawReq.headers, body: rawReq.body),
+        );
+        reqObj.path = pathOnly;
+        reqObj.payload = rawReq.payload;
+
+        const queryMap = new Map<str, str>();
+        if(queryStr.length > 0) {
+            const pairs = queryStr.split("&");
+            for(let i = 0; i < pairs.length; i = i + 1) {
+                const pair = pairs[i];
+                const eqIdx = pair.indexOf("=");
+                if(eqIdx != null) {
+                    const ei = eqIdx as int;
+                    if(ei > 0) {
+                        queryMap.set(pair.slice(0, ei), pair.slice(ei + 1));
+                    } else {
+                        queryMap.set(pair, "true");
+                    }
+                } else {
+                    queryMap.set(pair, "true");
+                }
+            }
+        }
+        reqObj.query = queryMap;
+        if(matched != null) {
+            reqObj.params = matched.params;
+        }
+
+        const self = this;
+        const runPipeline = async (idx: int): Task<Response?> => {
+            if(idx < self._middlewares.length) {
+                const mw = self._middlewares[idx];
+                const next = async (): Task<Response?> => {
+                    return await runPipeline(idx + 1);
+                };
+                return await mw(reqObj, next);
+            }
+            if(matched != null) {
+                return await matched.handler(reqObj);
+            }
+            return null;
+        };
+
+        const finalResp = await runPipeline(0);
+        if(finalResp != null) {
+            await self._sendWebResponse(connId, finalResp);
+        } else {
+            const notFoundHeaders = new Map<str, str>([["Content-Type", "text/plain"]]);
+            await sendHttpResponse$(connId, 404, "Not Found", notFoundHeaders, "Not Found", []);
+        }
+    }
+
+    private async _handleConnection(connId: int): Task<void> {
+        let keepAlive = true;
+        const wire = new WireReader(connId);
+        while(keepAlive) {
+            let rawReq: RawRequest? = null;
+            try {
+                rawReq = await Task.timeout(
+                    readHttpRequest(wire, this._maxContentLength),
+                    this._readTimeoutMs,
+                );
+            } catch(_err: TimeoutError) {
+                const errHeaders = new Map<str, str>([
+                    ["Content-Type", "text/plain"],
+                    ["Connection", "close"],
+                ]);
+                await this._sendBestEffort(
+                    connId,
+                    408,
+                    "Request Timeout",
+                    errHeaders,
+                    "Request Timeout",
+                );
+                break;
+            } catch(err: HttpRejection) {
+                const errHeaders = new Map<str, str>([
+                    ["Content-Type", "text/plain"],
+                    ["Connection", "close"],
+                ]);
+                await this._sendBestEffort(connId, err.status, err.reason, errHeaders, err.reason);
+                break;
+            } catch {
+                break;
+            }
+            if(rawReq == null) {
+                break;
+            }
+            const connHdr = rawReq.headers.get("connection");
+            if(connHdr != null && connHdr.toLowerCase() == "close") {
+                keepAlive = false;
+            }
+            const method = rawReq.method;
+            if(method == null) {
+                const errHeaders = new Map<str, str>([
+                    ["Content-Type", "text/plain"],
+                    ["Connection", "close"],
+                ]);
+                await sendHttpResponse$(
+                    connId,
+                    501,
+                    "Not Implemented",
+                    errHeaders,
+                    "Not Implemented",
+                    [],
+                );
+                break;
+            }
+            try {
+                await this._respond(connId, rawReq, method);
+            } catch {
+                const errHeaders = new Map<str, str>([
+                    ["Content-Type", "text/plain"],
+                    ["Connection", "close"],
+                ]);
+                await this._sendBestEffort(
+                    connId,
+                    500,
+                    "Internal Server Error",
+                    errHeaders,
+                    "Internal Server Error",
+                );
+                break;
+            }
+        }
+        tcpClose$(connId);
+    }
+
+    private async _sendBestEffort(
+        connId: int,
+        status: int,
+        statusText: str,
+        headers: Map<str,
+        str>,
+        body: str,
+    ): Task<void> {
+        try {
+            await sendHttpResponse$(connId, status, statusText, headers, body, []);
+        } catch {
+            // best effort: the connection may already be closed
+        }
+    }
+}
+
+export function serve(handler?: Handler, port: int = 3000): HttpServer {
+    const server = new HttpServer();
+    if(handler != null) {
+        server.all("*", handler);
+        server.listen(port);
+    }
+    return server;
+}

@@ -1300,6 +1300,8 @@ vendor/grammars/uiua-vscode:
 - source.uiua
 vendor/grammars/varlock:
 - source.env-spec
+vendor/grammars/varn-grammar:
+- source.vn
 vendor/grammars/verilog.tmbundle:
 - source.verilog
 vendor/grammars/verse-grammar:

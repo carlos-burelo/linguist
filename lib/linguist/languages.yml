@@ -8850,6 +8850,16 @@ Valve Data Format:
   ace_mode: text
   tm_scope: source.keyvalues
   language_id: 544060961
+Varn:
+  type: programming
+  color: "#6d28d9"
+  aliases:
+  - vn
+  extensions:
+  - ".vn"
+  tm_scope: source.vn
+  ace_mode: text
+  language_id: 148333214
 Velocity Template Language:
   type: markup
   color: "#507cff"
